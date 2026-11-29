@@ -19,7 +19,7 @@ type paSession struct {
 	baseSession
 
 	processName string
-	appName     string
+	aliases     []string
 
 	client *proto.Client
 
@@ -48,7 +48,7 @@ func newPASession(
 	sinkInputIndex uint32,
 	sinkInputChannels byte,
 	processName string,
-	appName string,
+	aliases []string,
 ) *paSession {
 
 	s := &paSession{
@@ -58,7 +58,7 @@ func newPASession(
 	}
 
 	s.processName = processName
-	s.appName = appName
+	s.aliases = aliases
 	s.name = processName
 	s.humanReadableDesc = processName
 
@@ -145,7 +145,7 @@ func (s *paSession) IsStale() bool {
 }
 
 func (s *paSession) Aliases() []string {
-	return []string{s.processName, s.appName}
+	return s.aliases
 }
 
 func (s *paSession) Release() {

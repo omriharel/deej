@@ -77,6 +77,29 @@ func TestSessionMapFindsSessionByNormalizedAlias(t *testing.T) {
 	}
 }
 
+func TestSessionMapFindsTauonByProcessAlias(t *testing.T) {
+	session := &fakeSession{
+		baseSession: baseSession{name: "tauon"},
+		aliases:     []string{"tauon", "tauonmb"},
+	}
+
+	m := &sessionMap{
+		m:    map[string][]Session{},
+		lock: &sync.Mutex{},
+	}
+
+	m.add(session)
+
+	matches, ok := m.get("tauonmb")
+	if !ok {
+		t.Fatal("expected to find Tauon by its process name")
+	}
+
+	if len(matches) != 1 || matches[0] != session {
+		t.Fatalf("unexpected alias matches: %#v", matches)
+	}
+}
+
 func TestHandleSliderMoveEventAdjustsEveryTargetOnOneSlider(t *testing.T) {
 	firefox := &fakeSession{baseSession: baseSession{name: "firefox"}}
 	discord := &fakeSession{baseSession: baseSession{name: "discord"}}

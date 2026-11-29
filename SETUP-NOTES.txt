@@ -85,6 +85,19 @@ does not need a restart. The default config comment also mentions this:
 "a list of process names to create a group".
 
 
+TAUON / CLIENTS WITHOUT APPLICATION PROPERTIES
+Tauon (process name "tauonmb", niri app_id "tauonmb") used to be ignored:
+its PipeWire sink input only exposes media.name/node.name "Tauon", with no
+application.name or application.process.binary. deej now asks the owning
+PipeWire client for its identity and also adds the client PID's comm/exe
+names as aliases. So this config works without renaming it:
+
+  4: [spotify, tauonmb]
+
+The session is stored as "tauon" and can be addressed as "tauon",
+"tauonmb", or "Tauon".
+
+
 ===============================================================================
 3. WHAT WAS ADDED TO THE FORK
 ===============================================================================
@@ -110,7 +123,8 @@ Code areas:
 
   pkg/deej/session_finder_linux.go
       PipeWire/Pulse client matching, including application.name fallback for
-      Flatpak/native clients.
+      Flatpak/native clients, client-info lookup for streams with no app
+      properties (Tauon/BASS), and PID comm/exe aliases.
 
   pkg/deej/tray_headless.go
       Headless build support. The package is built with -tags headless.
