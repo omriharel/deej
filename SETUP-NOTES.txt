@@ -144,13 +144,15 @@ The package is named deej-git and provides/conflicts with "deej".
 ===============================================================================
 
 IMPORTANT:
-The PKGBUILD does NOT build from this local directory. It clones:
-  https://github.com/Magrid0/deej.git
-  branch linux-autodetect-current-window
+The PKGBUILD builds from this local checkout (../..), not from GitHub.
 
 Therefore:
-  - Commit and push code changes before running makepkg, otherwise the
-    package will contain the old remote code.
+  - Commit code changes before running makepkg. Uncommitted files are NOT
+    included; makepkg clones the current HEAD into its build directory.
+  - No push is required before installing locally.
+  - If makepkg reports "is not a clone of ...", remove the stale source
+    cache once, then rebuild:
+      rm -rf packaging/arch/deej-git packaging/arch/src packaging/arch/pkg
   - The mic-loopback fix is NOT in the deej source. It lives in user config
     files described in section 6. Recompiling deej does not change it.
 
@@ -163,10 +165,9 @@ Normal rebuild + install:
   git status
   git add -A
   git commit -m "Describe your change"
-  git push origin linux-autodetect-current-window
 
   cd /home/magrid/Projects/Programming/deej/packaging/arch
-  makepkg -si
+  makepkg -sif
 
 "makepkg -si" builds the package and asks for sudo to install it.
 Do NOT run makepkg itself as root.

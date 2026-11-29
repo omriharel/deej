@@ -1,6 +1,6 @@
 # Maintainer: Magrid0
 pkgname=deej-git
-pkgver=0.9.10.r33.g0d73cdb
+pkgver=0.9.10.r34.g2f07ff4
 pkgrel=1
 pkgdesc="Open-source hardware volume mixer (Linux fork with auto serial detection and niri support)"
 arch=('x86_64' 'aarch64')
@@ -15,7 +15,9 @@ optdepends=(
 provides=('deej')
 conflicts=('deej')
 install=deej.install
-source=("$pkgname::git+https://github.com/Magrid0/deej.git#branch=linux-autodetect-current-window")
+# Build from this local checkout instead of cloning GitHub, so local commits
+# can be installed with `makepkg -si` without pushing first.
+source=("$pkgname::git+file://$startdir/../..")
 sha256sums=('SKIP')
 
 pkgver() {

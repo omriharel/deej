@@ -11,6 +11,10 @@ makepkg -si
 
 `makepkg -si` asks for your sudo password to install the package.
 
+The PKGBUILD builds from this local checkout (`../..`), not from GitHub.
+Commit your changes first; `makepkg` packages the current HEAD. Use
+`makepkg -sif` to force a rebuild after committing.
+
 Then enable the user service once:
 
 ```sh
