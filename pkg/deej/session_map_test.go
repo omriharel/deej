@@ -77,6 +77,38 @@ func TestSessionMapFindsSessionByNormalizedAlias(t *testing.T) {
 	}
 }
 
+func TestHandleSliderMoveEventAdjustsEveryTargetOnOneSlider(t *testing.T) {
+	firefox := &fakeSession{baseSession: baseSession{name: "firefox"}}
+	discord := &fakeSession{baseSession: baseSession{name: "discord"}}
+
+	config := &CanonicalConfig{SliderMapping: newSliderMap()}
+	config.SliderMapping.set(1, []string{"firefox", "discord"})
+
+	m := &sessionMap{
+		deej:   &Deej{config: config},
+		logger: zap.NewNop().Sugar(),
+		m: map[string][]Session{
+			"firefox": {firefox},
+			"discord": {discord},
+		},
+		lock:               &sync.Mutex{},
+		sessionFinder:      &fakeSessionFinder{},
+		lastSessionRefresh: time.Now(),
+	}
+
+	m.handleSliderMoveEvent(SliderMoveEvent{SliderID: 1, PercentValue: 0.42})
+
+	for name, session := range map[string]*fakeSession{"firefox": firefox, "discord": discord} {
+		if session.setCalls != 1 {
+			t.Fatalf("%s session was adjusted %d time(s), want 1", name, session.setCalls)
+		}
+
+		if session.volume != 0.42 {
+			t.Fatalf("%s session volume = %v, want 0.42", name, session.volume)
+		}
+	}
+}
+
 func TestHandleSliderMoveEventRetriesStaleSession(t *testing.T) {
 	oldSession := &fakeSession{
 		baseSession: baseSession{name: "firefox"},

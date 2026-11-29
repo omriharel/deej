@@ -1,5 +1,5 @@
 DEEJ LINUX FORK - SETUP, BUILD, AND TROUBLESHOOTING NOTES
-Last updated: 2026-10-20
+Last updated: 2026-11-29
 Repository: /home/magrid/Projects/Programming/deej
 Branch: linux-autodetect-current-window
 Remote: origin = https://github.com/Magrid0/deej.git
@@ -59,6 +59,30 @@ It only works while niri is running.
 
 "master" follows the current PipeWire default sink.
 "mic" would follow the current default source, if used.
+
+
+MULTIPLE APPS ON ONE SLIDER
+This is already supported by deej; no code change is needed. A slider can map
+to a YAML list instead of a single name. Either form is valid:
+
+  slider_mapping:
+    1: [firefox, discord]
+    2:
+      - deej.current
+      - mpv
+
+Both targets on that slider receive the same volume. This also works as a
+"whichever app is running" group, so one slider can cover several games or
+players. Do NOT write a single name followed by list items; that is invalid
+YAML ("block sequence entries are not allowed in this context"):
+
+  # WRONG
+  2: deej.current
+     - mpv
+
+Config changes are picked up automatically while deej is running; the service
+does not need a restart. The default config comment also mentions this:
+"a list of process names to create a group".
 
 
 ===============================================================================
