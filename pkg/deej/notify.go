@@ -33,24 +33,17 @@ func NewToastNotifier(logger *zap.SugaredLogger) (*ToastNotifier, error) {
 
 // Notify sends a toast notification (or falls back to other types of notification for older Windows versions)
 func (tn *ToastNotifier) Notify(title string, message string) {
+	if headlessBuild {
+		tn.logger.Infow(title, "details", message)
+		return
+	}
 
-	// we need to unpack deej.ico somewhere to remain portable. we already have it as bytes so it should be fine
-	appIconPath := filepath.Join(os.TempDir(), "deej.ico")
+	appIconPath := filepath.Join(os.TempDir(), "deej-notification"+icon.NotificationExtension)
 
 	if !util.FileExists(appIconPath) {
-		tn.logger.Debugw("Deej icon file missing, creating", "path", appIconPath)
-
-		f, err := os.Create(appIconPath)
-		if err != nil {
-			tn.logger.Errorw("Failed to create toast notification icon", "error", err)
-		}
-
-		if _, err = f.Write(icon.DeejLogo); err != nil {
+		if err := os.WriteFile(appIconPath, icon.Tray, 0644); err != nil {
 			tn.logger.Errorw("Failed to write toast notification icon", "error", err)
-		}
-
-		if err = f.Close(); err != nil {
-			tn.logger.Errorw("Failed to close toast notification icon", "error", err)
+			appIconPath = ""
 		}
 	}
 

@@ -4,10 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	ole "github.com/go-ole/go-ole"
 	ps "github.com/mitchellh/go-ps"
-	wca "github.com/moutend/go-wca"
+	"github.com/moutend/go-wca/pkg/wca"
 	"go.uber.org/zap"
 )
 
@@ -33,7 +34,8 @@ type masterSession struct {
 
 	eventCtx *ole.GUID
 
-	stale bool // when set to true, we should refresh sessions on the next call to SetVolume
+	deviceGeneration      *atomic.Uint32
+	generationAtDiscovery uint32
 }
 
 func newWCASession(
@@ -62,7 +64,6 @@ func newWCASession(
 		process, err := ps.FindProcess(int(pid))
 		if err != nil {
 			logger.Warnw("Failed to find process name by ID", "pid", pid, "error", err)
-			defer s.Release()
 
 			return nil, fmt.Errorf("find process name by pid: %w", err)
 		}
@@ -81,7 +82,7 @@ func newWCASession(
 
 	// use a self-identifying session name e.g. deej.sessions.chrome
 	s.logger = logger.Named(strings.TrimSuffix(s.Key(), ".exe"))
-	s.logger.Debugw(sessionCreationLogMessage, "session", s)
+	s.logger.Debugw(sessionCreationLogMessage, "target", s.Key(), "pid", pid)
 
 	return s, nil
 }
@@ -92,7 +93,7 @@ func newMasterSession(
 	eventCtx *ole.GUID,
 	key string,
 	loggerKey string,
-) (*masterSession, error) {
+) *masterSession {
 
 	s := &masterSession{
 		volume:   volume,
@@ -104,9 +105,9 @@ func newMasterSession(
 	s.name = key
 	s.humanReadableDesc = key
 
-	s.logger.Debugw(sessionCreationLogMessage, "session", s)
+	s.logger.Debugw(sessionCreationLogMessage, "target", s.Key())
 
-	return s, nil
+	return s
 }
 
 func (s *wcaSession) GetVolume() float32 {
@@ -114,6 +115,7 @@ func (s *wcaSession) GetVolume() float32 {
 
 	if err := s.volume.GetMasterVolume(&level); err != nil {
 		s.logger.Warnw("Failed to get session volume", "error", err)
+		return -1
 	}
 
 	return level
@@ -155,17 +157,21 @@ func (s *wcaSession) String() string {
 }
 
 func (s *masterSession) GetVolume() float32 {
+	if s.isStale() {
+		return -1
+	}
 	var level float32
 
 	if err := s.volume.GetMasterVolumeLevelScalar(&level); err != nil {
 		s.logger.Warnw("Failed to get session volume", "error", err)
+		return -1
 	}
 
 	return level
 }
 
 func (s *masterSession) SetVolume(v float32) error {
-	if s.stale {
+	if s.isStale() {
 		s.logger.Warnw("Session expired because default device has changed, triggering session refresh")
 		return errRefreshSessions
 	}
@@ -193,6 +199,6 @@ func (s *masterSession) String() string {
 	return fmt.Sprintf(sessionStringFormat, s.humanReadableDesc, s.GetVolume())
 }
 
-func (s *masterSession) markAsStale() {
-	s.stale = true
+func (s *masterSession) isStale() bool {
+	return s.deviceGeneration != nil && s.deviceGeneration.Load() != s.generationAtDiscovery
 }
