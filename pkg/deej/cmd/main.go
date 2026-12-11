@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
+	"io"
+	"os"
 
 	"github.com/omriharel/deej/pkg/deej"
 )
@@ -15,13 +18,16 @@ var (
 	verbose bool
 )
 
-func init() {
+func main() {
+	var managed bool
+	flag.BoolVar(&managed, "hotplug-child", false, "")
+	hotplug := registerHotplugFlags()
 	flag.BoolVar(&verbose, "verbose", false, "show verbose logs (useful for debugging serial)")
 	flag.BoolVar(&verbose, "v", false, "shorthand for --verbose")
 	flag.Parse()
-}
-
-func main() {
+	if err := hotplug.setWorkingDirectory(); err != nil {
+		panic(err)
+	}
 
 	// first we need a logger
 	logger, err := deej.NewLogger(buildType)
@@ -30,6 +36,12 @@ func main() {
 	}
 
 	named := logger.Named("main")
+	if handled, err := hotplug.run(named); handled {
+		if err != nil {
+			named.Fatalw("Windows hotplug setup failed", "error", err)
+		}
+		return
+	}
 	named.Debug("Created logger")
 
 	named.Infow("Version info",
@@ -59,8 +71,17 @@ func main() {
 		d.SetVersion(versionString)
 	}
 
-	// onwards, to glory
-	if err = d.Initialize(); err != nil {
+	ctx := context.Background()
+	if managed {
+		childContext, cancel := context.WithCancel(ctx)
+		defer cancel()
+		ctx = childContext
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			cancel()
+		}()
+	}
+	if err = d.InitializeContext(ctx); err != nil {
 		named.Fatalw("Failed to initialize deej", "error", err)
 	}
 }

@@ -25,10 +25,7 @@ func EnsureDirExists(path string) error {
 // try using it to prevent further errors.
 func FileExists(filename string) bool {
 	info, err := os.Stat(filename)
-	if os.IsNotExist(err) {
-		return false
-	}
-	return !info.IsDir()
+	return err == nil && !info.IsDir()
 }
 
 // Linux returns true if we're running on Linux
@@ -39,7 +36,7 @@ func Linux() bool {
 // SetupCloseHandler creates a 'listener' on a new goroutine which will notify the
 // program if it receives an interrupt from the OS
 func SetupCloseHandler() chan os.Signal {
-	c := make(chan os.Signal)
+	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 
 	return c
@@ -54,24 +51,15 @@ func GetCurrentWindowProcessNames() ([]string, error) {
 
 // OpenExternal spawns a detached window with the provided command and argument
 func OpenExternal(logger *zap.SugaredLogger, cmd string, arg string) error {
-
-	// use cmd for windows, bash for linux
-	execCommandArgs := []string{"cmd.exe", "/C", "start", "/b", cmd, arg}
-	if Linux() {
-		execCommandArgs = []string{"/bin/bash", "-c", fmt.Sprintf("%s %s", cmd, arg)}
+	command := exec.Command(cmd, arg)
+	if err := command.Start(); err != nil {
+		return fmt.Errorf("start %s: %w", cmd, err)
 	}
-
-	command := exec.Command(execCommandArgs[0], execCommandArgs[1:]...)
-
-	if err := command.Run(); err != nil {
-		logger.Warnw("Failed to spawn detached process",
-			"command", cmd,
-			"argument", arg,
-			"error", err)
-
-		return fmt.Errorf("spawn detached proc: %w", err)
-	}
-
+	go func() {
+		if err := command.Wait(); err != nil {
+			logger.Warnw("External program exited", "command", cmd, "error", err)
+		}
+	}()
 	return nil
 }
 
@@ -83,6 +71,9 @@ func NormalizeScalar(v float32) float32 {
 
 // SignificantlyDifferent returns true if there's a significant enough volume difference between two given values
 func SignificantlyDifferent(old float32, new float32, noiseReductionLevel string) bool {
+	if noiseReductionLevel == "off" || noiseReductionLevel == "none" {
+		return old != new
+	}
 
 	const (
 		noiseReductionHigh = "high"
