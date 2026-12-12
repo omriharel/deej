@@ -19,9 +19,17 @@ slider_mapping:
 invert_sliders: false
 
 # settings for connecting to the arduino board
+# windows only - boards with a CH340 chip can use 'winusb' instead of a COM port, see docs/winusb.md
 com_port: COM4
 baud_rate: 9600
 
 # adjust the amount of signal noise reduction depending on your hardware quality
 # supported values are "low" (excellent hardware), "default" (regular hardware) or "high" (bad, noisy hardware)
 noise_reduction: default
+
+# volume jump guard: a slider jumping UP by more than this many percent at once is held back,
+# and only applied if it stays that high for volume_jump_guard_ms. glitches from a noisy or
+# damaged serial line last one reading (~10 ms), so they never get through; normal slider
+# movement isn't affected. going down is never held. set the percent to 0 to turn it off
+volume_jump_guard_percent: 10
+volume_jump_guard_ms: 300

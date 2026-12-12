@@ -27,6 +27,9 @@ type CanonicalConfig struct {
 
 	NoiseReductionLevel string
 
+	VolumeJumpGuardPercent int
+	VolumeJumpGuardHold    time.Duration
+
 	logger             *zap.SugaredLogger
 	notifier           Notifier
 	stopWatcherChannel chan bool
@@ -53,6 +56,8 @@ const (
 	configKeyCOMPort             = "com_port"
 	configKeyBaudRate            = "baud_rate"
 	configKeyNoiseReductionLevel = "noise_reduction"
+	configKeyJumpGuardPercent    = "volume_jump_guard_percent"
+	configKeyJumpGuardMs         = "volume_jump_guard_ms"
 
 	defaultCOMPort  = "COM4"
 	defaultBaudRate = 9600
@@ -89,6 +94,8 @@ func NewConfig(logger *zap.SugaredLogger, notifier Notifier) (*CanonicalConfig, 
 	userConfig.SetDefault(configKeyInvertSliders, false)
 	userConfig.SetDefault(configKeyCOMPort, defaultCOMPort)
 	userConfig.SetDefault(configKeyBaudRate, defaultBaudRate)
+	userConfig.SetDefault(configKeyJumpGuardPercent, defaultVolumeJumpGuardPercent)
+	userConfig.SetDefault(configKeyJumpGuardMs, defaultVolumeJumpGuardHoldMs)
 
 	internalConfig := viper.New()
 	internalConfig.SetConfigName(internalConfigName)
@@ -146,7 +153,9 @@ func (cc *CanonicalConfig) Load() error {
 	cc.logger.Infow("Config values",
 		"sliderMapping", cc.SliderMapping,
 		"connectionInfo", cc.ConnectionInfo,
-		"invertSliders", cc.InvertSliders)
+		"invertSliders", cc.InvertSliders,
+		"volumeJumpGuardPercent", cc.VolumeJumpGuardPercent,
+		"volumeJumpGuardHold", cc.VolumeJumpGuardHold.String())
 
 	return nil
 }
@@ -238,6 +247,10 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 
 	cc.InvertSliders = cc.userConfig.GetBool(configKeyInvertSliders)
 	cc.NoiseReductionLevel = cc.userConfig.GetString(configKeyNoiseReductionLevel)
+
+	// 0 turns the jump guard off
+	cc.VolumeJumpGuardPercent = cc.userConfig.GetInt(configKeyJumpGuardPercent)
+	cc.VolumeJumpGuardHold = time.Duration(cc.userConfig.GetInt(configKeyJumpGuardMs)) * time.Millisecond
 
 	cc.logger.Debug("Populated config fields from vipers")
 
