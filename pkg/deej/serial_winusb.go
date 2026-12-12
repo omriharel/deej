@@ -22,6 +22,7 @@ import (
 const (
 	winusbPortName      = "winusb"
 	winusbRetryInterval = 3 * time.Second
+	winusbLineQueue     = 256 // ~2.5 s of lines at the sketch's 10 ms rate
 )
 
 func isWinUSBPort(port string) bool {
@@ -108,10 +109,16 @@ func (sio *SerialIO) winusbSupervisor(stop <-chan struct{}, done chan<- struct{}
 // pumpWinUSB feeds lines into handleLine until the device fails (returns true)
 // or a stop is requested (returns false).
 func (sio *SerialIO) pumpWinUSB(logger *zap.SugaredLogger, dev *ch340.Device, stop <-chan struct{}) bool {
-	lines := make(chan string)
+	// The reader goroutine must never wait for handleLine. There is no kernel
+	// driver buffering for us here: while nothing is calling ReadPipe, the
+	// CH340's tiny FIFO overflows and drops bytes, which glues lines together
+	// ("1023|300" + "1023|300" -> "1023|1023|300") and briefly hands one
+	// slider's value to another. handleLine can stall for hundreds of ms (it
+	// blocks on the session map while audio sessions are re-scanned), so lines
+	// are queued here, and when the queue is full the oldest is dropped: every
+	// line is a full snapshot of all sliders, so only the newest ones matter.
+	lines := make(chan string, winusbLineQueue)
 	readErr := make(chan error, 1)
-	quit := make(chan struct{})
-	defer close(quit)
 
 	go func() {
 		reader := bufio.NewReader(dev)
@@ -131,8 +138,15 @@ func (sio *SerialIO) pumpWinUSB(logger *zap.SugaredLogger, dev *ch340.Device, st
 			}
 			select {
 			case lines <- line:
-			case <-quit:
-				return
+			default:
+				// queue full: drop the oldest line (we are the only sender, so
+				// there is room again afterwards)
+				select {
+				case <-lines:
+					sio.droppedLines.Add(1)
+				default:
+				}
+				lines <- line
 			}
 		}
 	}()

@@ -72,3 +72,24 @@ Do this to upload a new sketch from the Arduino IDE, or to undo the change.
   `com_port` values work exactly as before.
 - Tested so far on one CH340 (chip version 0x31) with the stock deej sketch at
   9600 baud.
+- In WinUSB mode deej reads the board itself, with no driver buffering the data.
+  The reader therefore never waits on the rest of deej: lines are queued and,
+  if deej falls behind, the oldest are dropped. An earlier version of this mode
+  let the CH340's buffer overflow while deej was busy re-scanning audio
+  sessions. Lines got glued together (`1023|300` + `1023|300` became
+  `1023|1023|300`), and one slider briefly got another slider's value.
+
+## Bad lines and volume spikes (all modes)
+
+Two guards in deej's line handling also apply to COM ports:
+
+- A line is dropped if any value is above 1023 (before, only the first value
+  was checked). A change in the number of sliders only counts once it repeats
+  on 10 lines in a row, so one damaged line can't reset every slider.
+- **Volume jump guard:** if a slider jumps *up* by more than
+  `volume_jump_guard_percent` (default 10) at once, the jump only goes through
+  once the slider has stayed that high for `volume_jump_guard_ms` (default 300).
+  A glitch lasts one reading, so it is ignored, while moving a slider by hand
+  arrives as small steps that pass straight through. Only a very fast flick
+  waits 300 ms. Going down is never held. Set the percent to `0` to turn this
+  off. Each ignored glitch is logged as "Ignored a brief volume jump".

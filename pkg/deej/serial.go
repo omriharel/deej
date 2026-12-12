@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jacobsa/go-serial/serial"
@@ -34,9 +35,13 @@ type SerialIO struct {
 
 	sliderMoveConsumers []chan SliderMoveEvent
 
+	// line and jump guards (see slider_guard.go)
+	guard sliderGuard
+
 	// WinUSB mode only (see serial_winusb.go)
-	usbStop chan struct{}
-	usbDone chan struct{}
+	usbStop      chan struct{}
+	usbDone      chan struct{}
+	droppedLines atomic.Int64
 }
 
 // SliderMoveEvent represents a single slider move captured by deej
@@ -239,11 +244,18 @@ func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) c
 }
 
 func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
+	sio.handleLineAt(logger, line, time.Now())
+}
+
+func (sio *SerialIO) handleLineAt(logger *zap.SugaredLogger, line string, now time.Time) {
 
 	// this function receives an unsanitized line which is guaranteed to end with LF,
 	// but most lines will end with CRLF. it may also have garbage instead of
 	// deej-formatted values, so we must check for that! just ignore bad ones
+	sio.guard.logStats(logger, now, sio.droppedLines.Swap(0))
+
 	if !expectedLinePattern.MatchString(line) {
+		sio.guard.rejected++
 		return
 	}
 
@@ -254,11 +266,35 @@ func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
 	splitLine := strings.Split(line, "|")
 	numSliders := len(splitLine)
 
+	// convert string values to integers ("1023" -> 1023). a value above 1023
+	// means the line is garbage (i.e. "4558|925|41|643|220", or two lines glued
+	// together after lost bytes), so drop the whole line
+	numbers := make([]int, numSliders)
+	for sliderIdx, stringValue := range splitLine {
+		number, _ := strconv.Atoi(stringValue)
+		if number > 1023 {
+			sio.guard.rejected++
+			return
+		}
+		numbers[sliderIdx] = number
+	}
+
+	// a different slider count is only believed once it repeats on several
+	// lines in a row: a single damaged line ("1023|1023|300" from a 2-slider
+	// board) would otherwise reset every slider and apply its values as-is
+	if !sio.guard.acceptSliderCount(numSliders, sio.lastKnownNumSliders) {
+		if sio.lastKnownNumSliders != 0 {
+			sio.guard.rejected++
+		}
+		return
+	}
+
 	// update our slider count, if needed - this will send slider move events for all
 	if numSliders != sio.lastKnownNumSliders {
 		logger.Infow("Detected sliders", "amount", numSliders)
 		sio.lastKnownNumSliders = numSliders
 		sio.currentSliderPercentValues = make([]float32, numSliders)
+		sio.guard.resetHolds(numSliders)
 
 		// reset everything to be an impossible value to force the slider move event later
 		for idx := range sio.currentSliderPercentValues {
@@ -268,17 +304,7 @@ func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
 
 	// for each slider:
 	moveEvents := []SliderMoveEvent{}
-	for sliderIdx, stringValue := range splitLine {
-
-		// convert string values to integers ("1023" -> 1023)
-		number, _ := strconv.Atoi(stringValue)
-
-		// turns out the first line could come out dirty sometimes (i.e. "4558|925|41|643|220")
-		// so let's check the first number for correctness just in case
-		if sliderIdx == 0 && number > 1023 {
-			sio.logger.Debugw("Got malformed line from serial, ignoring", "line", line)
-			return
-		}
+	for sliderIdx, number := range numbers {
 
 		// map the value from raw to a "dirty" float between 0 and 1 (e.g. 0.15451...)
 		dirtyFloat := float32(number) / 1023.0
@@ -289,6 +315,13 @@ func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
 		// if sliders are inverted, take the complement of 1.0
 		if sio.deej.config.InvertSliders {
 			normalizedScalar = 1 - normalizedScalar
+		}
+
+		// a sudden jump up must hold for a moment before it is applied (a glitch lasts
+		// one line, a hand needs far longer). going down is always applied at once
+		if !sio.guard.allowVolume(logger, sliderIdx, sio.currentSliderPercentValues[sliderIdx], normalizedScalar, now,
+			sio.deej.config.VolumeJumpGuardPercent, sio.deej.config.VolumeJumpGuardHold) {
+			continue
 		}
 
 		// check if it changes the desired state (could just be a jumpy raw slider value)
