@@ -1,16 +1,20 @@
 package deej
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/spf13/viper"
 	"go.uber.org/zap"
-
-	"github.com/omriharel/deej/pkg/deej/util"
 )
 
 // CanonicalConfig provides application-wide access to configuration fields,
@@ -26,10 +30,14 @@ type CanonicalConfig struct {
 	InvertSliders bool
 
 	NoiseReductionLevel string
+	usbVendorID         uint16
+	usbProductID        uint16
 
 	logger             *zap.SugaredLogger
 	notifier           Notifier
-	stopWatcherChannel chan bool
+	stopWatcherChannel chan struct{}
+	stopWatcherOnce    sync.Once
+	lock               sync.RWMutex
 
 	reloadConsumers []chan bool
 
@@ -38,13 +46,8 @@ type CanonicalConfig struct {
 }
 
 const (
-	userConfigFilepath     = "config.yaml"
-	internalConfigFilepath = "preferences.yaml"
-
-	userConfigName     = "config"
+	userConfigFilepath = "config.yaml"
 	internalConfigName = "preferences"
-
-	userConfigPath = "."
 
 	configType = "yaml"
 
@@ -61,12 +64,16 @@ const (
 // has to be defined as a non-constant because we're using path.Join
 var internalConfigPath = path.Join(".", logDirectory)
 
-var defaultSliderMapping = func() *sliderMap {
-	emptyMap := newSliderMap()
-	emptyMap.set(0, []string{masterSessionName})
-
-	return emptyMap
-}()
+// Keep the generated configuration small so it works as a starting point for
+// any controller. The example in the repository also shows multi-app mappings.
+const defaultUserConfig = `# Select the serial port used by your Arduino.
+com_port: %s
+baud_rate: 9600
+invert_sliders: false
+noise_reduction: default
+slider_mapping:
+  0: master
+`
 
 // NewConfig creates a config instance for the deej object and sets up viper instances for deej's config files
 func NewConfig(logger *zap.SugaredLogger, notifier Notifier) (*CanonicalConfig, error) {
@@ -76,14 +83,12 @@ func NewConfig(logger *zap.SugaredLogger, notifier Notifier) (*CanonicalConfig, 
 		logger:             logger,
 		notifier:           notifier,
 		reloadConsumers:    []chan bool{},
-		stopWatcherChannel: make(chan bool),
+		stopWatcherChannel: make(chan struct{}),
 	}
 
 	// distinguish between the user-provided config (config.yaml) and the internal config (logs/preferences.yaml)
 	userConfig := viper.New()
-	userConfig.SetConfigName(userConfigName)
-	userConfig.SetConfigType(configType)
-	userConfig.AddConfigPath(userConfigPath)
+	userConfig.SetConfigFile(userConfigFilepath)
 
 	userConfig.SetDefault(configKeySliderMapping, map[string][]string{})
 	userConfig.SetDefault(configKeyInvertSliders, false)
@@ -105,16 +110,10 @@ func NewConfig(logger *zap.SugaredLogger, notifier Notifier) (*CanonicalConfig, 
 
 // Load reads deej's config files from disk and tries to parse them
 func (cc *CanonicalConfig) Load() error {
+	cc.lock.Lock()
+	defer cc.lock.Unlock()
+
 	cc.logger.Debugw("Loading config", "path", userConfigFilepath)
-
-	// make sure it exists
-	if !util.FileExists(userConfigFilepath) {
-		cc.logger.Warnw("Config file not found", "path", userConfigFilepath)
-		cc.notifier.Notify("Can't find configuration!",
-			fmt.Sprintf("%s must be in the same directory as deej. Please re-launch", userConfigFilepath))
-
-		return fmt.Errorf("config file doesn't exist: %s", userConfigFilepath)
-	}
 
 	// load the user config
 	if err := cc.userConfig.ReadInConfig(); err != nil {
@@ -151,9 +150,61 @@ func (cc *CanonicalConfig) Load() error {
 	return nil
 }
 
+// createDefaultConfig is used only at startup. An editor temporarily removing
+// config.yaml during a reload should never cause deej to recreate it.
+func createDefaultConfig(filename string) error {
+	file, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	port := defaultCOMPort
+	if runtime.GOOS == "linux" {
+		port = "/dev/ttyUSB0"
+	}
+	_, writeErr := fmt.Fprintf(file, defaultUserConfig, port)
+	closeErr := file.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
+}
+
+type serialSettings struct {
+	port           string
+	baudRate       int
+	usbVendorID    uint16
+	usbProductID   uint16
+	invert         bool
+	noiseReduction string
+}
+
+func (cc *CanonicalConfig) serialSettings() serialSettings {
+	cc.lock.RLock()
+	defer cc.lock.RUnlock()
+	return serialSettings{
+		port:           cc.ConnectionInfo.COMPort,
+		baudRate:       cc.ConnectionInfo.BaudRate,
+		usbVendorID:    cc.usbVendorID,
+		usbProductID:   cc.usbProductID,
+		invert:         cc.InvertSliders,
+		noiseReduction: cc.NoiseReductionLevel,
+	}
+}
+
+func (cc *CanonicalConfig) sliderMapping() *sliderMap {
+	cc.lock.RLock()
+	defer cc.lock.RUnlock()
+	return cc.SliderMapping
+}
+
 // SubscribeToChanges allows external components to receive updates when the config is reloaded
 func (cc *CanonicalConfig) SubscribeToChanges() chan bool {
-	c := make(chan bool)
+	cc.lock.Lock()
+	defer cc.lock.Unlock()
+	c := make(chan bool, 1)
 	cc.reloadConsumers = append(cc.reloadConsumers, c)
 
 	return c
@@ -162,71 +213,106 @@ func (cc *CanonicalConfig) SubscribeToChanges() chan bool {
 // WatchConfigFileChanges starts watching for configuration file changes
 // and attempts reloading the config when they happen
 func (cc *CanonicalConfig) WatchConfigFileChanges() {
-	cc.logger.Debugw("Starting to watch user config file for changes", "path", userConfigFilepath)
+	cc.lock.RLock()
+	filename := cc.userConfig.ConfigFileUsed()
+	cc.lock.RUnlock()
 
-	const (
-		minTimeBetweenReloadAttempts = time.Millisecond * 500
-		delayBetweenEventAndReload   = time.Millisecond * 50
-	)
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		cc.logger.Warnw("Could not create config watcher", "error", err)
+		return
+	}
+	defer watcher.Close()
 
-	lastAttemptedReload := time.Now()
+	// Watch the directory so atomic editor saves that replace config.yaml
+	// are picked up alongside ordinary writes.
+	if err := watcher.Add(filepath.Dir(filename)); err != nil {
+		cc.logger.Warnw("Could not watch config directory", "error", err)
+		return
+	}
 
-	// establish watch using viper as opposed to doing it ourselves, though our internal cooldown is still required
-	cc.userConfig.WatchConfig()
-	cc.userConfig.OnConfigChange(func(event fsnotify.Event) {
+	const debounce = 150 * time.Millisecond
+	timer := time.NewTimer(debounce)
+	timer.Stop()
+	defer timer.Stop()
+	var reload <-chan time.Time
 
-		// when we get a write event...
-		if event.Op&fsnotify.Write == fsnotify.Write {
-
-			now := time.Now()
-
-			// ... check if it's not a duplicate (many editors will write to a file twice)
-			if lastAttemptedReload.Add(minTimeBetweenReloadAttempts).Before(now) {
-
-				// and attempt reload if appropriate
-				cc.logger.Debugw("Config file modified, attempting reload", "event", event)
-
-				// wait a bit to let the editor actually flush the new file contents to disk
-				<-time.After(delayBetweenEventAndReload)
-
-				if err := cc.Load(); err != nil {
-					cc.logger.Warnw("Failed to reload config file", "error", err)
-				} else {
-					cc.logger.Info("Reloaded config successfully")
-					cc.notifier.Notify("Configuration reloaded!", "Your changes have been applied.")
-
-					cc.onConfigReloaded()
-				}
-
-				// don't forget to update the time
-				lastAttemptedReload = now
+	for {
+		select {
+		case <-cc.stopWatcherChannel:
+			return
+		case event, ok := <-watcher.Events:
+			if !ok {
+				return
 			}
+			if sameConfigFile(event.Name, filename) && event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) != 0 {
+				if reload != nil && !timer.Stop() {
+					<-timer.C
+				}
+				timer.Reset(debounce)
+				reload = timer.C
+			}
+		case err, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+			cc.logger.Warnw("Config watcher error", "error", err)
+		case <-reload:
+			reload = nil
+			if err := cc.Load(); err != nil {
+				cc.logger.Warnw("Failed to reload config file", "error", err)
+				continue
+			}
+			cc.onConfigReloaded()
+			cc.notifier.Notify("Configuration reloaded!", "Your changes have been applied.")
 		}
-	})
+	}
+}
 
-	// wait till they stop us
-	<-cc.stopWatcherChannel
-	cc.logger.Debug("Stopping user config file watcher")
-	cc.userConfig.OnConfigChange(nil)
+func sameConfigFile(eventPath, configPath string) bool {
+	eventName, configName := filepath.Base(eventPath), filepath.Base(configPath)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(eventName, configName)
+	}
+	return eventName == configName
 }
 
 // StopWatchingConfigFile signals our filesystem watcher to stop
 func (cc *CanonicalConfig) StopWatchingConfigFile() {
-	cc.stopWatcherChannel <- true
+	cc.stopWatcherOnce.Do(func() { close(cc.stopWatcherChannel) })
 }
 
 func (cc *CanonicalConfig) populateFromVipers() error {
+	vendorID, productID := uint16(0x1A86), uint16(0x7523) // CH340, as used in the fork's default
+	for key, id := range map[string]*uint16{"com.vid": &vendorID, "com.pid": &productID} {
+		if cc.userConfig.IsSet(key) {
+			parsed, err := parseUSBID(cc.userConfig.Get(key))
+			if err != nil {
+				return fmt.Errorf("%s: %w", key, err)
+			}
+			*id = parsed
+		}
+	}
 
-	// merge the slider mappings from the user and internal configs
+	userMapping, err := cc.readSliderMapping()
+	if err != nil {
+		return err
+	}
+
 	cc.SliderMapping = sliderMapFromConfigs(
-		cc.userConfig.GetStringMapStringSlice(configKeySliderMapping),
+		userMapping,
 		cc.internalConfig.GetStringMapStringSlice(configKeySliderMapping),
 	)
 
 	// get the rest of the config fields - viper saves us a lot of effort here
-	cc.ConnectionInfo.COMPort = cc.userConfig.GetString(configKeyCOMPort)
-
+	cc.ConnectionInfo.COMPort = strings.TrimSpace(cc.userConfig.GetString(configKeyCOMPort))
 	cc.ConnectionInfo.BaudRate = cc.userConfig.GetInt(configKeyBaudRate)
+	if cc.userConfig.IsSet("com.port") {
+		cc.ConnectionInfo.COMPort = strings.TrimSpace(cc.userConfig.GetString("com.port"))
+	}
+	if cc.userConfig.IsSet("com.baud_rate") {
+		cc.ConnectionInfo.BaudRate = cc.userConfig.GetInt("com.baud_rate")
+	}
 	if cc.ConnectionInfo.BaudRate <= 0 {
 		cc.logger.Warnw("Invalid baud rate specified, using default value",
 			"key", configKeyBaudRate,
@@ -238,16 +324,72 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 
 	cc.InvertSliders = cc.userConfig.GetBool(configKeyInvertSliders)
 	cc.NoiseReductionLevel = cc.userConfig.GetString(configKeyNoiseReductionLevel)
+	cc.usbVendorID, cc.usbProductID = vendorID, productID
 
 	cc.logger.Debug("Populated config fields from vipers")
 
 	return nil
 }
 
+func (cc *CanonicalConfig) readSliderMapping() (map[string][]string, error) {
+	if !cc.userConfig.IsSet("profiles") {
+		if cc.userConfig.GetString("active_profile") != "" {
+			return nil, errors.New("active_profile requires a profiles list")
+		}
+		return cc.userConfig.GetStringMapStringSlice(configKeySliderMapping), nil
+	}
+
+	var profiles []struct {
+		Name          string
+		SliderMapping map[string][]string `mapstructure:"slider_mapping"`
+	}
+	if err := cc.userConfig.UnmarshalKey("profiles", &profiles); err != nil {
+		return nil, fmt.Errorf("read profiles: %w", err)
+	}
+	active := strings.ToLower(strings.TrimSpace(cc.userConfig.GetString("active_profile")))
+	var selected map[string][]string
+	names := make(map[string]bool, len(profiles))
+	found := false
+	for index, profile := range profiles {
+		name := strings.ToLower(strings.TrimSpace(profile.Name))
+		if name == "" || names[name] {
+			return nil, fmt.Errorf("profile %d must have a unique, nonempty name", index+1)
+		}
+		names[name] = true
+		if (active == "" && index == 0) || name == active {
+			selected, found = profile.SliderMapping, true
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("no mapping profile matches %q", active)
+	}
+	return selected, nil
+}
+
+func parseUSBID(raw interface{}) (uint16, error) {
+	switch value := raw.(type) {
+	case int:
+		if value >= 0 && value <= 0xffff {
+			return uint16(value), nil
+		}
+	case string:
+		value = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "0x")
+		if id, err := strconv.ParseUint(value, 16, 16); err == nil {
+			return uint16(id), nil
+		}
+	}
+	return 0, fmt.Errorf("invalid USB identifier %v (expected a four-digit hexadecimal ID)", raw)
+}
+
 func (cc *CanonicalConfig) onConfigReloaded() {
+	cc.lock.RLock()
+	defer cc.lock.RUnlock()
 	cc.logger.Debug("Notifying consumers about configuration reload")
 
 	for _, consumer := range cc.reloadConsumers {
-		consumer <- true
+		select {
+		case consumer <- true:
+		default: // A pending notification already tells the consumer to read the latest values.
+		}
 	}
 }

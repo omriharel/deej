@@ -2,10 +2,9 @@ package deej
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
-
-	"github.com/thoas/go-funk"
 )
 
 type sliderMap struct {
@@ -25,24 +24,26 @@ func sliderMapFromConfigs(userMapping map[string][]string, internalMapping map[s
 
 	// copy targets from user config, ignoring empty values
 	for sliderIdxString, targets := range userMapping {
-		sliderIdx, _ := strconv.Atoi(sliderIdxString)
+		sliderIdx, err := strconv.Atoi(sliderIdxString)
+		if err != nil || sliderIdx < 0 {
+			continue
+		}
 
-		resultMap.set(sliderIdx, funk.FilterString(targets, func(s string) bool {
-			return s != ""
+		resultMap.set(sliderIdx, slices.DeleteFunc(slices.Clone(targets), func(s string) bool {
+			return s == ""
 		}))
 	}
 
 	// add targets from internal configs, ignoring duplicate or empty values
 	for sliderIdxString, targets := range internalMapping {
-		sliderIdx, _ := strconv.Atoi(sliderIdxString)
-
-		existingTargets, ok := resultMap.get(sliderIdx)
-		if !ok {
-			existingTargets = []string{}
+		sliderIdx, err := strconv.Atoi(sliderIdxString)
+		if err != nil || sliderIdx < 0 {
+			continue
 		}
 
-		filteredTargets := funk.FilterString(targets, func(s string) bool {
-			return (!funk.ContainsString(existingTargets, s)) && s != ""
+		existingTargets, _ := resultMap.get(sliderIdx)
+		filteredTargets := slices.DeleteFunc(slices.Clone(targets), func(s string) bool {
+			return s == "" || slices.Contains(existingTargets, s)
 		})
 
 		existingTargets = append(existingTargets, filteredTargets...)

@@ -1,7 +1,6 @@
 package deej
 
 import (
-	"errors"
 	"fmt"
 
 	"go.uber.org/zap"
@@ -12,12 +11,8 @@ import (
 // normal PulseAudio volume (100%)
 const maxVolume = 0x10000
 
-var errNoSuchProcess = errors.New("No such process")
-
 type paSession struct {
 	baseSession
-
-	processName string
 
 	client *proto.Client
 
@@ -49,13 +44,11 @@ func newPASession(
 		sinkInputChannels: sinkInputChannels,
 	}
 
-	s.processName = processName
 	s.name = processName
 	s.humanReadableDesc = processName
 
 	// use a self-identifying session name e.g. deej.sessions.chrome
 	s.logger = logger.Named(s.Key())
-	s.logger.Debugw(sessionCreationLogMessage, "session", s)
 
 	return s
 }
@@ -66,6 +59,7 @@ func newMasterSession(
 	streamIndex uint32,
 	streamChannels byte,
 	isOutput bool,
+	key string,
 ) *masterSession {
 
 	s := &masterSession{
@@ -75,20 +69,10 @@ func newMasterSession(
 		isOutput:       isOutput,
 	}
 
-	var key string
-
-	if isOutput {
-		key = masterSessionName
-	} else {
-		key = inputSessionName
-	}
-
 	s.logger = logger.Named(key)
 	s.master = true
 	s.name = key
 	s.humanReadableDesc = key
-
-	s.logger.Debugw(sessionCreationLogMessage, "session", s)
 
 	return s
 }
@@ -101,6 +85,7 @@ func (s *paSession) GetVolume() float32 {
 
 	if err := s.client.Request(&request, &reply); err != nil {
 		s.logger.Warnw("Failed to get session volume", "error", err)
+		return -1
 	}
 
 	level := parseChannelVolumes(reply.ChannelVolumes)
@@ -144,7 +129,7 @@ func (s *masterSession) GetVolume() float32 {
 
 		if err := s.client.Request(&request, &reply); err != nil {
 			s.logger.Warnw("Failed to get session volume", "error", err)
-			return 0
+			return -1
 		}
 
 		level = parseChannelVolumes(reply.ChannelVolumes)
@@ -156,7 +141,7 @@ func (s *masterSession) GetVolume() float32 {
 
 		if err := s.client.Request(&request, &reply); err != nil {
 			s.logger.Warnw("Failed to get session volume", "error", err)
-			return 0
+			return -1
 		}
 
 		level = parseChannelVolumes(reply.ChannelVolumes)
@@ -203,21 +188,24 @@ func (s *masterSession) String() string {
 	return fmt.Sprintf(sessionStringFormat, s.humanReadableDesc, s.GetVolume())
 }
 
-func createChannelVolumes(channels byte, volume float32) []uint32 {
-	volumes := make([]uint32, channels)
+func createChannelVolumes(channels byte, volume float32) proto.ChannelVolumes {
+	volumes := make(proto.ChannelVolumes, channels)
 
 	for i := range volumes {
-		volumes[i] = uint32(volume * maxVolume)
+		volumes[i] = proto.Volume(volume * maxVolume)
 	}
 
 	return volumes
 }
 
-func parseChannelVolumes(volumes []uint32) float32 {
-	var level uint32
+func parseChannelVolumes(volumes proto.ChannelVolumes) float32 {
+	if len(volumes) == 0 {
+		return -1
+	}
+	var level uint64
 
 	for _, volume := range volumes {
-		level += volume
+		level += uint64(volume)
 	}
 
 	return float32(level) / float32(len(volumes)) / float32(maxVolume)

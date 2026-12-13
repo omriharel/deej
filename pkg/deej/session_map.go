@@ -2,13 +2,12 @@ package deej
 
 import (
 	"fmt"
-	"regexp"
+	"slices"
+	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/omriharel/deej/pkg/deej/util"
-	"github.com/thoas/go-funk"
 	"go.uber.org/zap"
 )
 
@@ -16,13 +15,19 @@ type sessionMap struct {
 	deej   *Deej
 	logger *zap.SugaredLogger
 
-	m    map[string][]Session
-	lock sync.Locker
+	// All session discovery, volume changes and release run on the audio worker.
+	m       map[string][]Session
+	mapping *sliderMap
 
-	sessionFinder SessionFinder
+	sessionFinder   SessionFinder
+	refreshRequests chan struct{}
+	done            chan struct{}
+	releaseErr      error
 
 	lastSessionRefresh time.Time
-	unmappedSessions   []Session
+	lastRefreshFailed  bool
+	unmappedTargets    []string
+	pendingVolumes     map[int]float32
 }
 
 const (
@@ -54,18 +59,17 @@ const (
 	maxTimeBetweenSessionRefreshes = time.Second * 45
 )
 
-// this matches friendly device names (on Windows), e.g. "Headphones (Realtek Audio)"
-var deviceSessionKeyPattern = regexp.MustCompile(`^.+ \(.+\)$`)
-
 func newSessionMap(deej *Deej, logger *zap.SugaredLogger, sessionFinder SessionFinder) (*sessionMap, error) {
 	logger = logger.Named("sessions")
 
 	m := &sessionMap{
-		deej:          deej,
-		logger:        logger,
-		m:             make(map[string][]Session),
-		lock:          &sync.Mutex{},
-		sessionFinder: sessionFinder,
+		deej:            deej,
+		logger:          logger,
+		m:               make(map[string][]Session),
+		sessionFinder:   sessionFinder,
+		pendingVolumes:  make(map[int]float32),
+		refreshRequests: make(chan struct{}, 1),
+		done:            make(chan struct{}),
 	}
 
 	logger.Debug("Created session map instance")
@@ -73,130 +77,157 @@ func newSessionMap(deej *Deej, logger *zap.SugaredLogger, sessionFinder SessionF
 	return m, nil
 }
 
-func (m *sessionMap) initialize() error {
-	if err := m.getAndAddSessions(); err != nil {
-		m.logger.Warnw("Failed to get all sessions during session map initialization", "error", err)
-		return fmt.Errorf("get all sessions during init: %w", err)
-	}
-
-	m.setupOnConfigReload()
-	m.setupOnSliderMove()
-
-	return nil
-}
-
 func (m *sessionMap) release() error {
-	if err := m.sessionFinder.Release(); err != nil {
-		m.logger.Warnw("Failed to release session finder during session map release", "error", err)
-		return fmt.Errorf("release session finder during release: %w", err)
-	}
-
-	return nil
+	<-m.done
+	return m.releaseErr
 }
 
-// assumes the session map is clean!
-// only call on a new session map or as part of refreshSessions which calls reset
+// Keep the previous sessions available if discovery fails temporarily.
 func (m *sessionMap) getAndAddSessions() error {
-
-	// mark that we're refreshing before anything else
 	m.lastSessionRefresh = time.Now()
-	m.unmappedSessions = nil
 
 	sessions, err := m.sessionFinder.GetAllSessions()
+	m.lastRefreshFailed = err != nil
 	if err != nil {
 		m.logger.Warnw("Failed to get sessions from session finder", "error", err)
 		return fmt.Errorf("get sessions from SessionFinder: %w", err)
 	}
 
+	m.clear()
 	for _, session := range sessions {
 		m.add(session)
-
-		if !m.sessionMapped(session) {
-			m.logger.Debugw("Tracking unmapped session", "session", session)
-			m.unmappedSessions = append(m.unmappedSessions, session)
-		}
 	}
+	m.updateMapping(m.deej.config.sliderMapping())
 
-	m.logger.Infow("Got all audio sessions successfully", "sessionMap", m)
+	keys := make([]string, 0, len(m.m))
+	for key := range m.m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	m.logger.Debugw("Active audio targets", "targets", keys)
 
 	return nil
 }
 
-func (m *sessionMap) setupOnConfigReload() {
+func (m *sessionMap) updateMapping(mapping *sliderMap) {
+	if m.mapping != mapping {
+		clear(m.pendingVolumes)
+	}
+	m.mapping = mapping
+	m.unmappedTargets = nil
+	for key := range m.m {
+		if !m.sessionMapped(key) {
+			m.unmappedTargets = append(m.unmappedTargets, key)
+		}
+	}
+}
+
+func (m *sessionMap) watch() {
 	configReloadedChannel := m.deej.config.SubscribeToChanges()
-
-	go func() {
-		for {
-			select {
-			case <-configReloadedChannel:
-				m.logger.Info("Detected config reload, attempting to re-acquire all audio sessions")
-				m.refreshSessions(false)
-			}
-		}
-	}()
-}
-
-func (m *sessionMap) setupOnSliderMove() {
 	sliderEventsChannel := m.deej.serial.SubscribeToSliderMoveEvents()
-
-	go func() {
-		for {
-			select {
-			case event := <-sliderEventsChannel:
-				m.handleSliderMoveEvent(event)
-			}
-		}
-	}()
-}
-
-// performance: explain why force == true at every such use to avoid unintended forced refresh spams
-func (m *sessionMap) refreshSessions(force bool) {
-
-	// make sure enough time passed since the last refresh, unless force is true in which case always clear
-	if !force && m.lastSessionRefresh.Add(minTimeBetweenSessionRefreshes).After(time.Now()) {
-		return
+	var deviceChanges <-chan struct{}
+	if finder, ok := m.sessionFinder.(interface{ defaultDeviceChanges() <-chan struct{} }); ok {
+		deviceChanges = finder.defaultDeviceChanges()
 	}
 
-	// clear and release sessions first
-	m.clear()
+	go func() {
+		defer close(m.done)
+		if finder, ok := m.sessionFinder.(interface{ enterAudioThread() (func(), error) }); ok {
+			leave, err := finder.enterAudioThread()
+			if err != nil {
+				m.logger.Warnw("Could not initialize the audio worker", "error", err)
+			} else {
+				defer leave()
+			}
+		}
+		defer func() {
+			m.clear()
+			m.releaseErr = m.sessionFinder.Release()
+		}()
+		if err := m.getAndAddSessions(); err != nil {
+			m.logger.Warnw("Audio is unavailable, waiting for the next scan", "error", err)
+		}
+
+		retry := time.NewTicker(minTimeBetweenSessionRefreshes)
+		defer retry.Stop()
+		for {
+			select {
+			case <-m.deej.stopChannel:
+				return
+			case <-configReloadedChannel:
+				m.logger.Info("Detected config reload, attempting to re-acquire all audio sessions")
+				m.refreshSessions(true)
+			case <-deviceChanges:
+				m.refreshSessions(true)
+			case <-m.refreshRequests:
+				m.refreshSessions(true)
+			case event := <-sliderEventsChannel:
+				m.handleSliderMoveEvent(event)
+			case <-retry.C:
+				m.retryPendingVolumes()
+			}
+		}
+	}()
+}
+
+func (m *sessionMap) retryPendingVolumes() {
+	if len(m.pendingVolumes) == 0 || !m.refreshSessions(false) {
+		return
+	}
+	for slider, value := range m.pendingVolumes {
+		targets, _ := m.mapping.get(slider)
+		_, failed := m.applySliderValue(targets, value)
+		if !failed && len(m.m) > 0 {
+			delete(m.pendingVolumes, slider)
+		}
+	}
+}
+
+func (m *sessionMap) requestRefresh() {
+	select {
+	case m.refreshRequests <- struct{}{}:
+	default:
+	}
+}
+
+func (m *sessionMap) refreshSessions(force bool) bool {
+	// Explicit refreshes skip the cooldown unless the last scan failed.
+	if (!force || m.lastRefreshFailed) && time.Since(m.lastSessionRefresh) < minTimeBetweenSessionRefreshes {
+		return false
+	}
 
 	if err := m.getAndAddSessions(); err != nil {
 		m.logger.Warnw("Failed to re-acquire all audio sessions", "error", err)
-	} else {
-		m.logger.Debug("Re-acquired sessions successfully")
+		return false
 	}
+	m.logger.Debug("Re-acquired sessions successfully")
+	return true
 }
 
-// returns true if a session is not currently mapped to any slider, false otherwise
+// returns true if a session is currently mapped to a slider
 // special sessions (master, system, mic) and device-specific sessions always count as mapped,
 // even when absent from the config. this makes sense for every current feature that uses "unmapped sessions"
-func (m *sessionMap) sessionMapped(session Session) bool {
+func (m *sessionMap) sessionMapped(key string) bool {
 
 	// count master/system/mic as mapped
-	if funk.ContainsString([]string{masterSessionName, systemSessionName, inputSessionName}, session.Key()) {
+	if key == masterSessionName || key == systemSessionName || key == inputSessionName {
 		return true
 	}
 
 	// count device sessions as mapped
-	if deviceSessionKeyPattern.MatchString(session.Key()) {
-		return true
+	for _, session := range m.m[key] {
+		if endpoint, ok := session.(interface{ isEndpoint() bool }); ok && endpoint.isEndpoint() {
+			return true
+		}
 	}
 
 	matchFound := false
 
 	// look through the actual mappings
-	m.deej.config.SliderMapping.iterate(func(sliderIdx int, targets []string) {
+	m.mapping.iterate(func(sliderIdx int, targets []string) {
 		for _, target := range targets {
-
-			// ignore special transforms
-			if m.targetHasSpecialTransform(target) {
-				continue
-			}
-
-			// safe to assume this has a single element because we made sure there's no special transform
-			target = m.resolveTarget(target)[0]
-
-			if target == session.Key() {
+			target = strings.ToLower(target)
+			if !m.targetHasSpecialTransform(target) && !strings.HasPrefix(target, "!") && target == key {
 				matchFound = true
 				return
 			}
@@ -207,68 +238,68 @@ func (m *sessionMap) sessionMapped(session Session) bool {
 }
 
 func (m *sessionMap) handleSliderMoveEvent(event SliderMoveEvent) {
-
-	// first of all, ensure our session map isn't moldy
 	if m.lastSessionRefresh.Add(maxTimeBetweenSessionRefreshes).Before(time.Now()) {
 		m.logger.Debug("Stale session map detected on slider move, refreshing")
 		m.refreshSessions(true)
 	}
 
-	// get the targets mapped to this slider from the config
-	targets, ok := m.deej.config.SliderMapping.get(event.SliderID)
+	// A slider event can arrive before the config reload notification.
+	if mapping := m.deej.config.sliderMapping(); mapping != m.mapping {
+		m.updateMapping(mapping)
+	}
+	targets, ok := m.mapping.get(event.SliderID)
 
 	// if slider not found in config, silently ignore
 	if !ok {
 		return
 	}
 
-	targetFound := false
-	adjustmentFailed := false
+	found, failed := m.applySliderValue(targets, event.PercentValue)
+	if (!found || failed) && m.refreshSessions(failed) {
+		if latest, ok := m.mapping.get(event.SliderID); ok {
+			_, failed = m.applySliderValue(latest, event.PercentValue)
+		}
+	}
+	if failed || len(m.m) == 0 {
+		m.pendingVolumes[event.SliderID] = event.PercentValue
+	} else {
+		delete(m.pendingVolumes, event.SliderID)
+	}
+}
 
-	// for each possible target for this slider...
+func (m *sessionMap) applySliderValue(targets []string, value float32) (found, failed bool) {
+	var excluded map[string]bool
 	for _, target := range targets {
+		if strings.HasPrefix(target, "!") {
+			if excluded == nil {
+				excluded = make(map[string]bool)
+			}
+			excluded[strings.ToLower(strings.TrimPrefix(target, "!"))] = true
+		}
+	}
 
-		// resolve the target name by cleaning it up and applying any special transformations.
-		// depending on the transformation applied, this can result in more than one target name
-		resolvedTargets := m.resolveTarget(target)
-
-		// for each resolved target...
-		for _, resolvedTarget := range resolvedTargets {
-
-			// check the map for matching sessions
-			sessions, ok := m.get(resolvedTarget)
-
-			// no sessions matching this target - move on
-			if !ok {
+	for _, target := range targets {
+		if strings.HasPrefix(target, "!") {
+			continue
+		}
+		dynamic := m.targetHasSpecialTransform(strings.ToLower(target))
+		for _, resolvedTarget := range m.resolveTarget(target) {
+			if dynamic && excluded[resolvedTarget] {
 				continue
 			}
-
-			targetFound = true
-
-			// iterate all matching sessions and adjust the volume of each one
-			for _, session := range sessions {
-				if session.GetVolume() != event.PercentValue {
-					if err := session.SetVolume(event.PercentValue); err != nil {
+			for _, session := range m.m[resolvedTarget] {
+				found = true
+				if session.GetVolume() != value {
+					if err := session.SetVolume(value); err != nil {
 						m.logger.Warnw("Failed to set target session volume", "error", err)
-						adjustmentFailed = true
+						failed = true
 					}
 				}
 			}
 		}
 	}
 
-	// if we still haven't found a target or the volume adjustment failed, maybe look for the target again.
-	// processes could've opened since the last time this slider moved.
-	// if they haven't, the cooldown will take care to not spam it up
-	if !targetFound {
-		m.refreshSessions(false)
-	} else if adjustmentFailed {
-
-		// performance: the reason that forcing a refresh here is okay is that we'll only get here
-		// when a session's SetVolume call errored, such as in the case of a stale master session
-		// (or another, more catastrophic failure happens)
-		m.refreshSessions(true)
-	}
+	return found, failed
 }
 
 func (m *sessionMap) targetHasSpecialTransform(target string) bool {
@@ -302,53 +333,29 @@ func (m *sessionMap) applyTargetTransform(specialTargetName string) []string {
 			return nil
 		}
 
-		// we could have gotten a non-lowercase names from that, so let's ensure we return ones that are lowercase
-		for targetIdx, target := range currentWindowProcessNames {
-			currentWindowProcessNames[targetIdx] = strings.ToLower(target)
+		targets := currentWindowProcessNames[:0]
+		for _, name := range currentWindowProcessNames {
+			target := strings.ToLower(name)
+			if !slices.Contains(targets, target) {
+				targets = append(targets, target)
+			}
 		}
-
-		// remove dupes
-		return funk.UniqString(currentWindowProcessNames)
+		return targets
 
 	// get currently unmapped sessions
 	case specialTargetAllUnmapped:
-		targetKeys := make([]string, len(m.unmappedSessions))
-		for sessionIdx, session := range m.unmappedSessions {
-			targetKeys[sessionIdx] = session.Key()
-		}
-
-		return targetKeys
+		return m.unmappedTargets
 	}
 
 	return nil
 }
 
 func (m *sessionMap) add(value Session) {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-
 	key := value.Key()
-
-	existing, ok := m.m[key]
-	if !ok {
-		m.m[key] = []Session{value}
-	} else {
-		m.m[key] = append(existing, value)
-	}
-}
-
-func (m *sessionMap) get(key string) ([]Session, bool) {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-
-	value, ok := m.m[key]
-	return value, ok
+	m.m[key] = append(m.m[key], value)
 }
 
 func (m *sessionMap) clear() {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-
 	m.logger.Debug("Releasing and clearing all audio sessions")
 
 	for key, sessions := range m.m {
@@ -358,19 +365,7 @@ func (m *sessionMap) clear() {
 
 		delete(m.m, key)
 	}
+	m.unmappedTargets = nil
 
 	m.logger.Debug("Session map cleared")
-}
-
-func (m *sessionMap) String() string {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-
-	sessionCount := 0
-
-	for _, value := range m.m {
-		sessionCount += len(value)
-	}
-
-	return fmt.Sprintf("<%d audio sessions>", sessionCount)
 }

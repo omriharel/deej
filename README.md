@@ -33,6 +33,7 @@ deej consists of a [lightweight desktop client](#features) written in Go, and an
 - [How to run](#how-to-run)
   - [Requirements](#requirements)
   - [Download and installation](#download-and-installation)
+  - [Start deej when the controller is plugged in on Windows](#start-deej-when-the-controller-is-plugged-in-on-windows)
   - [Building from source](#building-from-source)
 - [Community](#community)
 - [License](#license)
@@ -45,7 +46,7 @@ deej is written in Go and [distributed](https://github.com/omriharel/deej/releas
   - Bind multiple apps per slider (i.e. one slider for all your games)
   - Bind the master channel
   - Bind "system sounds" (on Windows)
-  - Bind specific audio devices by name (on Windows)
+  - Bind specific audio devices by name on Windows and PulseAudio-compatible Linux
   - Bind currently active app (on Windows)
   - Bind all other unassigned apps
 - Control your microphone's input level
@@ -61,6 +62,7 @@ deej is written in Go and [distributed](https://github.com/omriharel/deej/releas
 
 - The sliders are connected to 5 (or as many as you like) analog pins on an Arduino Nano/Uno board. They're powered from the board's 5V output (see schematic)
 - The board connects via a USB cable to the PC
+- See the [Arduino firmware variants](./arduino/README.md) for filtered sliders, RGB volume indicators, or a rotary encoder with an LCD
 
 #### Schematic
 
@@ -73,7 +75,7 @@ deej is written in Go and [distributed](https://github.com/omriharel/deej/releas
 
 ## Slider mapping (configuration)
 
-deej uses a simple YAML-formatted configuration file named [`config.yaml`](./config.yaml), placed alongside the deej executable.
+deej reads [`config.yaml`](./config.yaml) from the directory in which you launch it.
 
 The config file determines which applications (and devices) are mapped to which sliders, and which parameters to use for the connection to the Arduino board, as well as other user preferences.
 
@@ -99,7 +101,7 @@ com_port: COM4
 baud_rate: 9600
 
 # adjust the amount of signal noise reduction depending on your hardware quality
-# supported values are "low" (excellent hardware), "default" (regular hardware) or "high" (bad, noisy hardware)
+# supported values are "off", "low", "default" and "high"
 noise_reduction: default
 ```
 
@@ -107,13 +109,40 @@ noise_reduction: default
 - `mic` is a special option to control your microphone's input level _(uses the default recording device)_
 - `deej.unmapped` is a special option to control all apps that aren't bound to any slider ("everything else")
 - On Windows, `deej.current` is a special option to control whichever app is currently in focus
+- Add `'!discord.exe'` to a list to exclude that app from `deej.current` or `deej.unmapped` on that slider
 - On Windows, you can specify a device's full name, i.e. `Speakers (Realtek High Definition Audio)`, to bind that device's level to a slider. This doesn't conflict with the default `master` and `mic` options, and works for both input and output devices.
   - Be sure to use the full device name, as seen in the menu that comes up when left-clicking the speaker icon in the tray menu
+- On Linux, use the device description shown in your sound settings. Use ` (input)` after the description for an input device, for example `USB Audio (input)`.
 - `system` is a special option on Windows to control the "System sounds" volume in the Windows mixer
 - All names are case-**in**sensitive, meaning both `chrome.exe` and `CHROME.exe` will work
 - You can create groups of process names (using a list) to either:
     - control more than one app with a single slider
     - choose whichever process in the group that's currently running (i.e. to have one slider control any game you're playing)
+
+For automatic USB serial port selection, use the following configuration. The example uses the CH340 adapter's USB IDs. Set the IDs for your board, or use `com_port` to select a specific port when several identical adapters are connected.
+
+```yaml
+com:
+  port: auto
+  baud_rate: 9600
+  vid: 0x1A86
+  pid: 0x7523
+```
+
+For multiple layouts, use `profiles` with `active_profile` in place of the top-level `slider_mapping`. Change `active_profile` and save the file to switch mappings. The first profile is selected when `active_profile` is omitted.
+
+```yaml
+active_profile: gaming
+profiles:
+  - name: default
+    slider_mapping:
+      0: master
+      1: spotify.exe
+  - name: gaming
+    slider_mapping:
+      0: master
+      1: [game.exe, discord.exe]
+```
 
 ## Build your own!
 
@@ -173,19 +202,42 @@ With many different 3D-printed designs being added to our [community showcase](.
 
 #### Linux
 
-- Install `libgtk-3-dev`, `libappindicator3-dev` and `libwebkit2gtk-4.0-dev` for system tray support. Pre-built Linux binaries aren't currently released, so you'll need to [build from source](#building-from-source). If there's demand for pre-built binaries, please [let me know](https://discord.gg/nf88NJu)!
+- Use PulseAudio or the PulseAudio compatibility server for PipeWire. For the tray build, install `libgtk-3-dev` and `libayatana-appindicator3-dev`.
 
 ### Download and installation
 
-- Head over to the [releases page](https://github.com/omriharel/deej/releases) and download the [latest version](https://github.com/omriharel/deej/releases/latest)'s executable and configuration file (`deej.exe` and `config.yaml`)
-- Place them in the same directory anywhere on your machine
-- (Optional, on Windows) Create a shortcut to `deej.exe` and copy it to `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup` to have deej run on boot
+- To use the features in this repository, build the executable from this checkout. The [upstream releases](https://github.com/omriharel/deej/releases) provide executable downloads for the original project.
+- Put the executable and `config.yaml` in the same directory and launch deej from that directory. If `config.yaml` is missing on first launch, deej creates one with slider 0 mapped to the master volume. Set `com_port` to the port used by your Arduino. deej keeps trying to connect when the port is unavailable and reconnects after a read failure.
+
+### Start deej when the controller is plugged in on Windows
+
+From the folder containing `deej.exe` and `config.yaml`, run `.\deej.exe -install-hotplug` in PowerShell. A background watcher starts now and at each Windows sign-in. It starts the mixer when the configured USB serial controller appears and closes that mixer when the controller is removed. If you quit from the tray, unplug and reconnect the controller to start the mixer again.
+
+Use the controller's COM port in `com_port`, or use `com.port: auto` with its USB VID/PID to follow COM port changes. USB detection can distinguish different USB IDs. With identical adapters, choose an explicit COM port. Remove any older deej shortcut in your Windows Startup folder if you had set up the previous autostart.
+
+Run `.\deej.exe -uninstall-hotplug` to remove the sign-in entry and stop the watcher and its mixer. Use `.\deej.exe -hotplug` to run a watcher for the current session.
 
 ### Building from source
 
-If you'd rather not download a compiled executable, or want to extend deej or modify it to your needs, feel free to clone the repository and build it yourself. All you need is a Go 1.14 (or above) environment on your machine. If you go this route, make sure to check out the [developer scripts](./pkg/deej/scripts).
+Install Go 1.27.5 or later and run the command for your platform from the repository root.
 
-Like other Go packages, you can also use the `go get` tool: `go get -u github.com/omriharel/deej`. Please note that the package code now resides in the `pkg/deej` directory, and needs to be imported from there if used inside another project.
+On Windows, build the executable and start it from PowerShell.
+
+```powershell
+go build -ldflags "-H=windowsgui -X main.buildType=release" -o deej.exe ./pkg/deej/cmd
+.\deej.exe
+```
+
+On Linux, build after installing the tray dependencies listed above.
+
+```sh
+go build -o deej ./pkg/deej/cmd
+./deej
+```
+
+Use `go build -tags headless -o deej ./pkg/deej/cmd` to build without tray dependencies.
+
+Use `go test ./...` to run the test suite or the [developer scripts](./pkg/deej/scripts) to build with version metadata.
 
 If you need any help with this, please [join our Discord server](https://discord.gg/nf88NJu).
 

@@ -1,3 +1,5 @@
+//go:build !headless
+
 package deej
 
 import (
@@ -7,17 +9,20 @@ import (
 	"github.com/omriharel/deej/pkg/deej/util"
 )
 
-func (d *Deej) initializeTray(onDone func()) {
+const headlessBuild = false
+
+func (d *Deej) initializeTray(run func() error) error {
 	logger := d.logger.Named("tray")
+	result := make(chan error, 1)
 
 	onReady := func() {
 		logger.Debug("Tray instance ready")
 
-		systray.SetTemplateIcon(icon.DeejLogo, icon.DeejLogo)
+		systray.SetTemplateIcon(icon.Tray, icon.Tray)
 		systray.SetTitle("deej")
 		systray.SetTooltip("deej")
 
-		editConfig := systray.AddMenuItem("Edit configuration", "Open config file with notepad")
+		editConfig := systray.AddMenuItem("Edit configuration", "Open config.yaml")
 		editConfig.SetIcon(icon.EditConfig)
 
 		refreshSessions := systray.AddMenuItem("Re-scan audio sessions", "Manually refresh audio sessions if something's stuck")
@@ -36,6 +41,8 @@ func (d *Deej) initializeTray(onDone func()) {
 		go func() {
 			for {
 				select {
+				case <-d.stopChannel:
+					return
 
 				// quit
 				case <-quit.ClickedCh:
@@ -49,7 +56,7 @@ func (d *Deej) initializeTray(onDone func()) {
 
 					editor := "notepad.exe"
 					if util.Linux() {
-						editor = "gedit"
+						editor = "xdg-open"
 					}
 
 					if err := util.OpenExternal(logger, editor, userConfigFilepath); err != nil {
@@ -60,27 +67,23 @@ func (d *Deej) initializeTray(onDone func()) {
 				case <-refreshSessions.ClickedCh:
 					logger.Info("Refresh sessions menu item clicked, triggering session map refresh")
 
-					// performance: the reason that forcing a refresh here is okay is that users can't spam the
-					// right-click -> select-this-option sequence at a rate that's meaningful to performance
-					d.sessions.refreshSessions(true)
+					d.sessions.requestRefresh()
 				}
 			}
 		}()
 
 		// actually start the main runtime
-		onDone()
+		result <- run()
+		systray.Quit()
 	}
 
 	onExit := func() {
 		logger.Debug("Tray exited")
+		d.signalStop()
 	}
 
 	// start the tray icon
 	logger.Debug("Running in tray")
 	systray.Run(onReady, onExit)
-}
-
-func (d *Deej) stopTray() {
-	d.logger.Debug("Quitting tray")
-	systray.Quit()
+	return <-result
 }

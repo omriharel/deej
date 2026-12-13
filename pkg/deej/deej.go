@@ -3,9 +3,11 @@
 package deej
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -26,7 +28,8 @@ type Deej struct {
 	serial   *SerialIO
 	sessions *sessionMap
 
-	stopChannel chan bool
+	stopChannel chan struct{}
+	stopOnce    sync.Once
 	version     string
 	verbose     bool
 }
@@ -51,7 +54,7 @@ func NewDeej(logger *zap.SugaredLogger, verbose bool) (*Deej, error) {
 		logger:      logger,
 		notifier:    notifier,
 		config:      config,
-		stopChannel: make(chan bool),
+		stopChannel: make(chan struct{}),
 		verbose:     verbose,
 	}
 
@@ -84,7 +87,16 @@ func NewDeej(logger *zap.SugaredLogger, verbose bool) (*Deej, error) {
 
 // Initialize sets up components and starts to run in the background
 func (d *Deej) Initialize() error {
+	return d.InitializeContext(context.Background())
+}
+
+// InitializeContext runs deej until the user quits or the context is canceled.
+func (d *Deej) InitializeContext(ctx context.Context) error {
 	d.logger.Debug("Initializing")
+
+	if err := createDefaultConfig(userConfigFilepath); err != nil {
+		return fmt.Errorf("create default configuration: %w", err)
+	}
 
 	// load the config for the first time
 	if err := d.config.Load(); err != nil {
@@ -92,27 +104,20 @@ func (d *Deej) Initialize() error {
 		return fmt.Errorf("load config during init: %w", err)
 	}
 
-	// initialize the session map
-	if err := d.sessions.initialize(); err != nil {
-		d.logger.Errorw("Failed to initialize session map", "error", err)
-		return fmt.Errorf("init session map: %w", err)
-	}
+	d.sessions.watch()
 
 	// decide whether to run with/without tray
+	stopInterruptHandler := d.setupInterruptHandler(ctx)
+	defer stopInterruptHandler()
 	if _, noTraySet := os.LookupEnv(envNoTray); noTraySet {
 
 		d.logger.Debugw("Running without tray icon", "reason", "envvar set")
 
 		// run in main thread while waiting on ctrl+C
-		d.setupInterruptHandler()
-		d.run()
-
-	} else {
-		d.setupInterruptHandler()
-		d.initializeTray(d.run)
+		return d.run()
 	}
 
-	return nil
+	return d.initializeTray(d.run)
 }
 
 // SetVersion causes deej to add a version string to its tray menu if called before Initialize
@@ -125,72 +130,51 @@ func (d *Deej) Verbose() bool {
 	return d.verbose
 }
 
-func (d *Deej) setupInterruptHandler() {
+func (d *Deej) setupInterruptHandler(ctx context.Context) func() {
 	interruptChannel := util.SetupCloseHandler()
-
 	go func() {
-		signal := <-interruptChannel
-		d.logger.Debugw("Interrupted", "signal", signal)
-		d.signalStop()
+		select {
+		case received := <-interruptChannel:
+			d.logger.Debugw("Interrupted", "signal", received)
+			d.signalStop()
+		case <-ctx.Done():
+			d.signalStop()
+		case <-d.stopChannel:
+		}
 	}()
+	return func() { signal.Stop(interruptChannel) }
 }
 
-func (d *Deej) run() {
+func (d *Deej) run() error {
 	d.logger.Info("Run loop starting")
 
-	// watch the config file for changes
-	go d.config.WatchConfigFileChanges()
-
-	// connect to the arduino for the first time
+	if err := d.serial.Start(); err != nil {
+		d.logger.Warnw("Initial serial connection failed, retrying in background", "error", err)
+		d.notifier.Notify("Waiting for Arduino", err.Error()+". deej will keep trying.")
+	}
+	watcherDone := make(chan struct{})
 	go func() {
-		if err := d.serial.Start(); err != nil {
-			d.logger.Warnw("Failed to start first-time serial connection", "error", err)
-
-			// If the port is busy, that's because something else is connected - notify and quit
-			if errors.Is(err, os.ErrPermission) {
-				d.logger.Warnw("Serial port seems busy, notifying user and closing",
-					"comPort", d.config.ConnectionInfo.COMPort)
-
-				d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", d.config.ConnectionInfo.COMPort),
-					"This serial port is busy, make sure to close any serial monitor or other deej instance.")
-
-				d.signalStop()
-
-				// also notify if the COM port they gave isn't found, maybe their config is wrong
-			} else if errors.Is(err, os.ErrNotExist) {
-				d.logger.Warnw("Provided COM port seems wrong, notifying user and closing",
-					"comPort", d.config.ConnectionInfo.COMPort)
-
-				d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", d.config.ConnectionInfo.COMPort),
-					"This serial port doesn't exist, check your configuration and make sure it's set correctly.")
-
-				d.signalStop()
-			}
-		}
+		defer close(watcherDone)
+		d.config.WatchConfigFileChanges()
 	}()
 
 	// wait until stopped (gracefully)
 	<-d.stopChannel
 	d.logger.Debug("Stop channel signaled, terminating")
 
-	if err := d.stop(); err != nil {
-		d.logger.Warnw("Failed to stop deej", "error", err)
-		os.Exit(1)
-	} else {
-		// exit with 0
-		os.Exit(0)
-	}
+	d.config.StopWatchingConfigFile()
+	<-watcherDone
+	return d.stop()
 }
 
 func (d *Deej) signalStop() {
 	d.logger.Debug("Signalling stop channel")
-	d.stopChannel <- true
+	d.stopOnce.Do(func() { close(d.stopChannel) })
 }
 
 func (d *Deej) stop() error {
 	d.logger.Info("Stopping")
 
-	d.config.StopWatchingConfigFile()
 	d.serial.Stop()
 
 	// release the session map
@@ -198,8 +182,6 @@ func (d *Deej) stop() error {
 		d.logger.Errorw("Failed to release session map", "error", err)
 		return fmt.Errorf("release session map: %w", err)
 	}
-
-	d.stopTray()
 
 	// attempt to sync on exit - this won't necessarily work but can't harm
 	d.logger.Sync()
